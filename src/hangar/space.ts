@@ -8,6 +8,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { LANDINGS, POWER } from '../data/parts';
 import { rocketById } from '../data/rockets';
@@ -44,6 +45,20 @@ const MARS_SUN = new THREE.Vector3(0.6, 0.42, 0.68).normalize();
 const CABLE_PTS: [number, number][] = [[-0.6, -0.6], [0.6, -0.6], [0, 0.7]];
 
 // ------------------------------------------------------------------ small building blocks
+/** Post pass: replace NaN/Inf with black and cap HDR values before the bloom. */
+const SANITIZE = {
+  uniforms: { tDiffuse: { value: null } },
+  vertexShader: /* glsl */ `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: /* glsl */ `
+uniform sampler2D tDiffuse; varying vec2 vUv;
+void main() {
+  vec4 c = texture2D(tDiffuse, vUv);
+  bvec4 bad = bvec4(c.r != c.r || abs(c.r) > 6.0e4, c.g != c.g || abs(c.g) > 6.0e4, c.b != c.b || abs(c.b) > 6.0e4, c.a != c.a || abs(c.a) > 6.0e4);
+  if (any(bad)) c = vec4(0.0, 0.0, 0.0, 1.0);
+  gl_FragColor = vec4(min(c.rgb, vec3(64.0)), c.a);
+}`,
+};
+
 const atmoVS = /* glsl */ `
 varying vec3 vN; varying vec3 vV;
 void main() {
@@ -87,6 +102,10 @@ function planet(id: BodyId, radius: number, sunDir: THREE.Vector3): THREE.Group 
       const b = [0.5, 0.3, 0.7, 0.18, 0.82][Math.floor(r() * 5)];
       return (b + (r() - 0.5) * 0.16) * 512;
     };
+    // Drawn as a grey-scale coverage mask (used as alphaMap). A colour map with
+    // transparent pixels filters toward black and left dark streaks round every cloud.
+    x.fillStyle = '#000';
+    x.fillRect(0, 0, 1024, 512);
     x.filter = 'blur(6px)';
     for (let i = 0; i < 240; i++) {
       x.fillStyle = `rgba(255,255,255,${0.03 + r() * 0.07})`;
@@ -103,8 +122,7 @@ function planet(id: BodyId, radius: number, sunDir: THREE.Vector3): THREE.Group 
     }
     x.filter = 'none';
     const t = new THREE.CanvasTexture(c);
-    t.colorSpace = THREE.SRGBColorSpace;
-    g.add(new THREE.Mesh(new THREE.SphereGeometry(radius * 1.008, 64, 48), new THREE.MeshStandardMaterial({ map: t, transparent: true, depthWrite: false, roughness: 1 })));
+    g.add(new THREE.Mesh(new THREE.SphereGeometry(radius * 1.008, 64, 48), new THREE.MeshStandardMaterial({ color: 0xffffff, alphaMap: t, transparent: true, depthWrite: false, roughness: 1 })));
   }
   return g;
 }
@@ -257,17 +275,102 @@ function entryWake(): THREE.Sprite {
   return sp;
 }
 
+/**
+ * Sunlit white paint in vacuum came out brighter than the bloom threshold, so
+ * whole spacecraft glowed and lost their shape. In the space scenes, swap bright
+ * non-metal, untextured materials for a dimmer, rougher copy (shared per material).
+ */
+const tamed = new Map<THREE.Material, THREE.Material>();
+function tameWhites(root: THREE.Object3D) {
+  const swap = (mat: THREE.Material): THREE.Material => {
+    const s = mat as THREE.MeshStandardMaterial;
+    if (!s.isMeshStandardMaterial || s.map || s.transparent || s.metalness > 0.5) return mat;
+    const l = s.color.r * 0.2126 + s.color.g * 0.7152 + s.color.b * 0.0722;
+    if (l < 0.55) return mat;
+    let c = tamed.get(mat);
+    if (!c) {
+      const k = s.clone();
+      k.color.multiplyScalar(0.55 / l);
+      k.roughness = Math.max(k.roughness, 0.72);
+      tamed.set(mat, (c = k));
+    }
+    return c;
+  };
+  root.traverse((o) => {
+    const me = o as THREE.Mesh;
+    if (!me.isMesh) return;
+    me.material = Array.isArray(me.material) ? me.material.map(swap) : swap(me.material);
+  });
+}
+
+/** Canvas texture helper: draw(ctx, w, h) on a w×h canvas, sRGB, repeat-wrapped. */
+function canvasTex(w: number, h: number, draw: (x: CanvasRenderingContext2D, w: number, h: number) => void): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  draw(c.getContext('2d')!, w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = 4;
+  return t;
+}
+
+let _capTex: { shell: THREE.Texture; shield: THREE.Texture } | null = null;
+/** Back shell: off-white SLA panels with seams; heat shield: brown PICA tiles. */
+function capsuleTextures() {
+  if (_capTex) return _capTex;
+  const r = rng(17);
+  const shell = canvasTex(512, 256, (x, w, h) => {
+    x.fillStyle = '#d6d2c8';
+    x.fillRect(0, 0, w, h);
+    for (let i = 0; i < 1400; i++) {
+      const v = 190 + Math.floor(r() * 40);
+      x.fillStyle = `rgba(${v},${v - 4},${v - 12},0.35)`;
+      x.fillRect(r() * w, r() * h, 2 + r() * 6, 2 + r() * 6);
+    }
+    x.strokeStyle = 'rgba(90,84,74,0.55)';
+    x.lineWidth = 2;
+    for (let i = 0; i < 24; i++) {
+      x.beginPath();
+      x.moveTo((i / 24) * w, 0);
+      x.lineTo((i / 24) * w, h);
+      x.stroke();
+    }
+    for (const f of [0.22, 0.5, 0.78]) {
+      x.beginPath();
+      x.moveTo(0, f * h);
+      x.lineTo(w, f * h);
+      x.stroke();
+    }
+  });
+  const shield = canvasTex(512, 512, (x, w, h) => {
+    x.fillStyle = '#5a3e2c';
+    x.fillRect(0, 0, w, h);
+    const n = 16;
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j < n; j++) {
+        const v = r() * 22 - 11;
+        x.fillStyle = `rgb(${92 + v},${64 + v * 0.8},${46 + v * 0.6})`;
+        x.fillRect((i * w) / n + 2, (j * h) / n + 2, w / n - 4, h / n - 4);
+      }
+  });
+  return (_capTex = { shell, shield });
+}
+
 /** Mars entry capsule: heat shield + back shell (+ optional cruise stage ring). */
 function capsule(scale: number, withCruise: boolean): { group: THREE.Group; shield: THREE.Object3D; cruise: THREE.Object3D | null; shell: THREE.Object3D } {
   const m = M();
+  const tex = capsuleTextures();
   const g = new THREE.Group();
-  const shieldMat = new THREE.MeshStandardMaterial({ color: 0x3a2a1f, roughness: 0.85 });
+  const shieldMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: tex.shield, roughness: 0.9 });
   const shield = cyl(0.35, 2.25, 0.55, shieldMat, 48);
   shield.position.y = -0.3;
   g.add(shield);
+  const shellMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: tex.shell, roughness: 0.78 });
   const shell = new THREE.Group();
-  shell.add(at(cyl(1.0, 2.2, 1.6, m.thermalWhite, 48), 0, 0.8, 0));
-  shell.add(at(cyl(0.55, 1.0, 0.55, m.thermalWhite, 32), 0, 1.85, 0));
+  shell.add(at(cyl(1.0, 2.2, 1.6, shellMat, 48), 0, 0.8, 0));
+  shell.add(at(cyl(0.55, 1.0, 0.55, shellMat, 32), 0, 1.85, 0));
   shell.add(at(cyl(0.5, 0.5, 0.06, m.paintGrey, 32), 0, 2.15, 0));
   for (let i = 0; i < 8; i++) {
     const a = (i / 8) * Math.PI * 2;
@@ -278,7 +381,12 @@ function capsule(scale: number, withCruise: boolean): { group: THREE.Group; shie
   if (withCruise) {
     const c = new THREE.Group();
     c.add(at(cyl(2.1, 2.1, 0.35, m.mliSilver, 48), 0, 0, 0));
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.9, 2.05, 48), m.solar);
+    // the cruise stage cells, with a softer clear coat: the mirror-sharp one caught the
+    // Sun and bloomed over the whole capsule
+    const cells = (m.solar as THREE.MeshPhysicalMaterial).clone();
+    cells.clearcoat = 0.45;
+    cells.clearcoatRoughness = 0.35;
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.9, 2.05, 48), cells);
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.18;
     c.add(ring);
@@ -471,6 +579,7 @@ export class SpaceCinema {
   private hotRim: THREE.Mesh | null = null;
   private dustAcc = 0;
   private plasmaAcc = 0;
+  private tmpV = new THREE.Vector3();
 
   constructor(private renderer: THREE.WebGLRenderer) {
     const sc = this.scene;
@@ -516,6 +625,9 @@ export class SpaceCinema {
     const rt = new THREE.WebGLRenderTarget(1, 1, { samples: 4, type: THREE.HalfFloatType });
     this.composer = new EffectComposer(renderer, rt);
     this.composer.addPass(new RenderPass(sc, this.camera));
+    // A single NaN/Inf pixel (e.g. an over-bright additive sprite in half float) is
+    // smeared over the whole screen by the bloom blur, giving black flashes. Scrub them.
+    this.composer.addPass(new ShaderPass(SANITIZE));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.7, 0.55, 0.94);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
@@ -538,12 +650,16 @@ export class SpaceCinema {
   /** Follow the high bay's adaptive quality tier (0 = best). */
   setQuality(tier: number) {
     const samples = tier >= 3 ? 0 : tier >= 2 ? 2 : 4;
-    for (const rt of [this.composer.renderTarget1, this.composer.renderTarget2])
-      if (rt.samples !== samples) {
-        rt.samples = samples;
-        rt.dispose();
-      }
     this.bloom.enabled = tier < 3;
+    // Changing `samples` on the live ping-pong targets left one of them broken, so every
+    // other frame came out black. Build fresh targets instead, then re-size the composer
+    // and the bloom chain to the renderer (the high bay may have changed the pixel ratio).
+    if (this.composer.renderTarget1.samples !== samples) {
+      const rt = new THREE.WebGLRenderTarget(1, 1, { samples, type: THREE.HalfFloatType });
+      this.composer.reset(rt);
+    }
+    const size = this.renderer.getSize(new THREE.Vector2());
+    this.resize(size.x, size.y);
   }
 
   /** Is a sequence playing that the mission clock should wait for? */
@@ -644,6 +760,7 @@ export class SpaceCinema {
     this.buildUpperStage();
     this.rocket = buildRocket(d.rocketId);
     this.world.add(this.rocket);
+    for (const o of [this.world, this.upper, this.fairL, this.fairR]) tameWhites(o);
 
     this.play('ascent', 15, true);
     this.ui.classList.add('show');
@@ -835,6 +952,15 @@ export class SpaceCinema {
     if (Math.floor(this.t * 4) !== Math.floor((this.t - dt) * 4)) this.drawMap();
     this.bloom.strength = this.scene.fog ? 0.3 : 0.7;
     this.sun.intensity = this.scene.fog ? 3.4 : 2.6;
+    // Depth precision: with the near plane at 0.05 the cloud deck and the Earth (16 units
+    // apart, thousands away) z-fought into black streaks. Push the near plane out to a
+    // safe fraction of the distance to the spacecraft, which is the closest thing in view.
+    const cam = this.camera;
+    const near = this.craft.visible ? THREE.MathUtils.clamp(cam.position.distanceTo(this.craft.getWorldPosition(this.tmpV)) * 0.06, 0.05, 1.5) : 0.05;
+    if (Math.abs(cam.near - near) > 1e-3) {
+      cam.near = near;
+      cam.updateProjectionMatrix();
+    }
     this.composer.render(dt0);
   }
 
@@ -1133,7 +1259,10 @@ export class SpaceCinema {
         cap.shield.position.y = -0.3 - ease(seg(tt, 1.2, 3.6)) * 14;
         shieldMat.emissiveIntensity = Math.max(0, 0.6 - tt * 0.4);
         this.chute!.visible = true;
-        this.chute!.position.set(0, alt + 2.2, 0);
+        // the riser lines meet at the top of the back shell, not in the air above it
+        this.craft.updateMatrixWorld(true);
+        const top = new THREE.Box3().setFromObject(cap.shell).max.y;
+        this.chute!.position.set(0, top - 0.05, 0);
         this.chute!.scale.setScalar(0.3 + ease(seg(tt, 0, 0.6)) * 0.7);
         if (!this.chute!.userData.pop) {
           this.chute!.userData.pop = true;
